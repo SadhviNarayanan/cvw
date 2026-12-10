@@ -29,9 +29,7 @@ module gshare import cvw::*; #(parameter cvw_t P,
   input  logic [XLEN-1:0] PCNextF, PCF, PCD, PCE, PCM,
   input  logic            BPBranchF, BranchD, BranchE, BranchM, BranchW, PCSrcE,
   // superscalar only
-  input  logic            BPWrongE,                 // Execute redirects fetch: repair the speculative history
-  input  logic            LateBrM, LateBrTakenM,     // Branch in Memory resolved there; PCSrcE was only assumed
-  input  logic            LateBrWrongM               // ... and fetch went the other way: Memory redirects fetch
+  input  logic            LateBrM, LateBrTakenM      // Branch in Memory resolved there; PCSrcE was only assumed
 );
 
   logic                   MatchD, MatchE, MatchM, MatchW;
@@ -63,6 +61,8 @@ module gshare import cvw::*; #(parameter cvw_t P,
 
   flopenrc #(k) IndexWReg(clk, reset, FlushW, ~StallW, IndexM, IndexW);
 
+  // Forward from Decode only if the Decode instruction is a branch
+  assign BranchMatchD = BranchD;
   assign MatchD = BranchMatchD & ~FlushE & (IndexF == IndexD);
   assign MatchE = BranchE & ~FlushM & (IndexF == IndexE);
   assign MatchM = BranchM & ~FlushW & (IndexF == IndexM);
@@ -96,33 +96,26 @@ module gshare import cvw::*; #(parameter cvw_t P,
 
   if (P.SUPERSCALAR_SUPPORTED) begin : sshistory
     logic [1:0]           BPDirM, NewBPDirLateM;
-    logic [k-1:0]         GHRRepairE, GHRRepairM;
-
-    // Forward from Decode using the predicted branch class, keeping decode off the predictor path
-    flopenrc #(1) BPBranchDReg(clk, reset, FlushD, ~StallD, BPBranchF, BranchMatchD);
+    logic                 PCSrcM, OutM;
 
     // Late branches resolve in Memory: retrain the counter with the real direction
     flopenrc #(2) PredictionRegM(clk, reset, FlushM, ~StallM, BPDirE, BPDirM);
     satCounter2 BPDirUpdateLateM(.BrDir(LateBrTakenM), .OldState(BPDirM), .NewState(NewBPDirLateM));
     assign NewBPDirFixM = LateBrM ? NewBPDirLateM : NewBPDirM;
 
-    // Registered global history: updated at fetch, repaired on a misprediction
-    assign GHRRepairE = BranchE ? {PCSrcE, GHRE[k-1:1]} : GHRE;
-    assign GHRRepairM = {LateBrTakenM, GHRM[k-1:1]};
-    assign GHRNextF = LateBrWrongM ? GHRRepairM :
-                      BPWrongE     ? GHRRepairE :
-                      BPBranchF    ? {BPDirF[1], GHRF[k-1:1]} : GHRF;
-
-    flopenr #(k) GHRFReg(clk, reset, ~StallF | reset, GHRNextF, GHRF);
-    flopenr #(k) GHRDReg(clk, reset, ~StallD, GHRF, GHRD);
-    flopenr #(k) GHREReg(clk, reset, ~StallE, GHRD, GHRE);
-    flopenr #(k) GHRMReg(clk, reset, ~StallM, GHRE, GHRM);
+    // Same history chain as scalar, with the Memory-resolved late branch direction
+    flopenrc #(1) PCSrcMReg(clk, reset, FlushM, ~StallM, PCSrcE, PCSrcM);
+    assign OutM = LateBrM ? LateBrTakenM : PCSrcM;
+    assign GHRE = BranchM ? {OutM, GHRM[k-1:1]} : GHRM;
+    assign GHRD = BranchE ? {PCSrcE, GHRE[k-1:1]} : GHRE;
+    assign GHRF = BranchD ? {BPDirD[1], GHRD[k-1:1]} : GHRD;
+    assign GHRNextF = BPBranchF ? {BPDirF[1], GHRF[k-1:1]} : GHRF;
+    flopenr #(k) GHRMReg(clk, reset, ~StallW & ~FlushW & BranchM, {OutM, GHRM[k-1:1]}, GHRM);
 
   end else begin : history
     logic [k-1:0]         GHRNextM;
     logic                 PCSrcM;
 
-    assign BranchMatchD = BranchD;
     assign NewBPDirFixM = NewBPDirM;
 
     // Speculative global history: shift in the predicted direction of branches in F and D
